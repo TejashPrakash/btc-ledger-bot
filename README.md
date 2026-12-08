@@ -1,9 +1,15 @@
+[![make.fun · u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4.svg)](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4?utm_source=github&utm_medium=readme&utm_campaign=u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
+[![rank](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/TejashPrakash/btc-ledger-bot/rank.svg)](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
+[![reward](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/TejashPrakash/btc-ledger-bot/reward.svg)](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4?utm_source=github&utm_medium=readme&utm_campaign=u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
+
 # BTC Ledger Mean-Reversion Bot
 
-Entry for make.fun's "BTC Ledger: Trade 14 Assets, Keep the Most BTC" bounty.
+Entry for make.fun's "BTC Ledger: Trade 14 Assets, Keep the Most BTC" bounty: https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4
+
+See [STRATEGY.md](STRATEGY.md) for the full decision logic.
 
 ## Strategy Summary
-Stay in cash (BTC) nearly all the time. Enter only on strong mean-reversion signals: price well below its 20-candle rolling mean (z-score ≤ -2.0), with a falling-knife filter. Position size is exactly 20% (minimum). Exit at mean recovery, after 4 candles, or at -1.2% stop loss. Force a trade if none filled by 60% of the window.
+Stay in cash (BTC) nearly all the time. Enter only on strong mean-reversion signals: price well below its 20-candle rolling mean (z-score ≤ -2.5), with a falling-knife filter. Position size is exactly 20% (minimum). Exit at mean recovery, after 3 candles, or at -1.0% stop loss. Hard fallback at line 518 guarantees the bar if no signal fires.
 
 ## Files
 - `main.ts` — The bot (Node 22+ runs TypeScript directly)
