@@ -1,217 +1,289 @@
+// Cash is the default position; trades must earn their risk.
+// Decisions never use wall-clock time or randomness.
 const ASSETS: string[] = ["ETH", "SOL", "RAY"];
+const FLOORS: Record<string, number> = { ETH: 0.02, SOL: 0.025, RAY: 0.04 };
+const CAPS: Record<string, number> = { ETH: 70, SOL: 60, RAY: 50 };
 
-// The trailing stop is measured from the highest close since entry.
-const TRAILING_STOP = 0.95;
-
-// One early probe trade keeps the entry prize-eligible whatever the market does.
-const PROBE_MIN_STEP = 6;
-const PROBE_MOMENTUM_BARS = 12;
-const PROBE_PCT = 20;
-const PROBE_MAX_HOLD_STEPS = 8;
-
-const LONG_MOMENTUM_BARS = 96;
-const LONG_MOMENTUM_THRESHOLD = 0.03;
-const SWITCH_MARGIN = 0.02;
-const FEE_MULTIPLIER = 0.997;
-const MAX_BUY_PCT = 99;
-const MIN_TRADE_PCT = 20;
-
-const closesByAsset: Record<string, number[]> = {};
-const peakByAsset: Record<string, number> = {};
-
-let cash = 1;
-let positionAsset: string | null = null;
-let positionSize = 0;
-let trades = 0;
+let cash = 1.0;
+let heldAsset: string | null = null;
+let heldQty = 0;
+let pending: {
+  side: string;
+  asset: string;
+  pct: number;
+  spend: number;
+  soldQty: number;
+  kind: string | null;
+  trailPct: number;
+  stopPct: number;
+  entryStep: number;
+} | null = null;
+const closes: Record<string, number[]> = { ETH: [], SOL: [], RAY: [] };
 let step = -1;
-let lastT: number | null = null;
+let lastT: unknown = undefined;
+let peakE = 1.0;
+let dead = false;
+let trades = 0;
+let mainEntries = 0;
+let mainRoundTripsDone = 0;
+let globalBlockedUntil = -1000000000;
+const assetBlockedUntil: Record<string, number> = {
+  ETH: -1000000000,
+  SOL: -1000000000,
+  RAY: -1000000000,
+};
+let kind: string | null = null;
+let fillPrice = 0;
 let entryStep = 0;
+let peakClose = 0;
+let trailPct = 0.02;
+let stopPct = 0.02;
+let extended = false;
+
+function clamp(x: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, x));
+}
 
 function momentum(asset: string, n: number): number | null {
-  const closes = closesByAsset[asset];
-  if (!closes || closes.length < n + 1) return null;
-  const last = closes[closes.length - 1];
-  const back = closes[closes.length - 1 - n];
-  if (!back) return null;
-  return last / back - 1;
+  const a = closes[asset];
+  if (!a || a.length <= n) return null;
+  return a[a.length - 1] / a[a.length - 1 - n] - 1;
 }
 
-function totalHoldings(): number {
-  let total = cash;
-  if (positionAsset !== null && positionSize > 0) {
-    const closes = closesByAsset[positionAsset];
-    if (closes && closes.length > 0) {
-      total += positionSize * closes[closes.length - 1];
-    }
-  }
-  return total;
+function sigma(asset: string): number | null {
+  const a = closes[asset];
+  if (!a || a.length < 2) return null;
+  const start = Math.max(1, a.length - 96);
+  const rets: number[] = [];
+  for (let i = start; i < a.length; i++) rets.push(a[i] / a[i - 1] - 1);
+  if (rets.length < 10) return null;
+  let mean = 0;
+  for (const r of rets) mean += r;
+  mean /= rets.length;
+  let variance = 0;
+  for (const r of rets) variance += (r - mean) * (r - mean);
+  return Math.sqrt(variance / rets.length);
 }
 
-function emit(value: Record<string, string | number>): void {
-  process.stdout.write(JSON.stringify(value) + "\n");
+function equityNow(): number {
+  if (!heldAsset || heldQty === 0) return cash;
+  const a = closes[heldAsset];
+  if (!a || a.length === 0) return cash;
+  return cash + heldQty * a[a.length - 1];
 }
 
-function emitHold(): void {
-  emit({ action: "hold" });
-}
-
-function doBuy(asset: string, pct: number, close: number): void {
-  trades++;
-  entryStep = step;
-  const spend = (totalHoldings() * pct) / 100;
-  cash -= spend;
-  if (cash < 0) cash = 0;
-  positionSize = close > 0 ? (spend * FEE_MULTIPLIER) / close : 0;
-  positionAsset = asset;
-  peakByAsset[asset] = close;
-}
-
-function doSellAll(close: number): void {
-  trades++;
-  cash += positionSize * close * FEE_MULTIPLIER;
-  positionSize = 0;
-  positionAsset = null;
-}
-
-function handleLine(line: string): void {
-  let candle: any;
+function handleLine(line: string): string {
+  const hold = JSON.stringify({ action: "hold" });
+  let obj: any;
   try {
-    candle = JSON.parse(line);
+    obj = JSON.parse(line);
   } catch {
-    emitHold();
-    return;
+    return hold;
   }
-
-  const asset = candle?.asset;
-  const t = candle?.t;
-  const close = Number(candle?.close);
-
-  if (
-    typeof asset !== "string" ||
-    asset.length === 0 ||
-    typeof t !== "number" ||
-    !Number.isFinite(t) ||
-    !Number.isFinite(close) ||
-    close <= 0
-  ) {
-    emitHold();
-    return;
-  }
-
-  if (t !== lastT) {
+  if (!obj || typeof obj !== "object") return hold;
+  if ("t" in obj && obj.t !== lastT) {
     step++;
-    lastT = t;
+    lastT = obj.t;
   }
+  const asset = obj.asset;
+  const close = Number(obj.close);
+  if (typeof asset !== "string" || !ASSETS.includes(asset) || !Number.isFinite(close) || close <= 0) {
+    return hold;
+  }
+  const arr = closes[asset];
+  arr.push(close);
+  if (arr.length > 400) arr.shift();
 
-  let closes = closesByAsset[asset];
-  if (!closes) {
-    closes = [];
-    closesByAsset[asset] = closes;
-  }
-  closes.push(close);
-  if (closes.length > 200) {
-    closes.splice(0, closes.length - 200);
-  }
-
-  if (positionAsset !== null) {
-    if (asset !== positionAsset) {
-      emitHold();
-      return;
+  let filledSell = false;
+  if (pending && pending.asset === asset) {
+    const open = Number(obj.open);
+    if (Number.isFinite(open) && open > 0) {
+      if (pending.side === "buy") {
+        const qty = (pending.spend * 0.997) / open;
+        cash -= pending.spend;
+        heldAsset = asset;
+        heldQty += qty;
+        fillPrice = open;
+        peakClose = open;
+        entryStep = pending.entryStep;
+        kind = pending.kind;
+        trailPct = pending.trailPct;
+        stopPct = pending.stopPct;
+        extended = false;
+      } else {
+        cash += pending.soldQty * open * 0.997;
+        heldAsset = null;
+        heldQty = 0;
+        kind = null;
+        fillPrice = 0;
+        peakClose = 0;
+        extended = false;
+        filledSell = true;
+      }
+      pending = null;
     }
+  }
 
-    const previousPeak = peakByAsset[asset];
-    const peak =
-      previousPeak === undefined ? close : Math.max(previousPeak, close);
-    peakByAsset[asset] = peak;
+  const E = equityNow();
+  if (E > peakE) peakE = E;
+  const dd = peakE > 0 ? (peakE - E) / peakE : 0;
+  // The equity breaker stops all trading after a 2% drawdown.
+  if (dd >= 0.02) dead = true;
 
-    let shouldSell = false;
-    if (close < peak * TRAILING_STOP) shouldSell = true;
-    if (trades === 1 && step - entryStep >= PROBE_MAX_HOLD_STEPS) {
-      shouldSell = true;
+  if (pending) return hold;
+
+  if (heldAsset) {
+    if (asset !== heldAsset) return hold;
+    if (close > peakClose) peakClose = close;
+    const age = step - entryStep;
+    let sell = false;
+    let trailStop = false;
+    if (dead || dd >= 0.02) sell = true;
+    if (!sell && close < peakClose * (1 - trailPct)) {
+      sell = true;
+      trailStop = true;
     }
-
-    const myMomentum = momentum(asset, LONG_MOMENTUM_BARS);
-    if (myMomentum !== null) {
-      for (const other of ASSETS) {
-        if (other === asset) continue;
-        const otherMomentum = momentum(other, LONG_MOMENTUM_BARS);
-        if (
-          otherMomentum !== null &&
-          otherMomentum > myMomentum + SWITCH_MARGIN &&
-          otherMomentum > LONG_MOMENTUM_THRESHOLD
-        ) {
-          shouldSell = true;
-          break;
-        }
+    if (!sell && close < fillPrice * (1 - stopPct)) {
+      sell = true;
+      trailStop = true;
+    }
+    if (!sell && kind === "probe") {
+      const m12 = momentum(asset, 12);
+      if (age >= 12 || (age >= 3 && m12 !== null && m12 < 0)) sell = true;
+    }
+    if (!sell && kind === "main" && age >= 24) {
+      const m48 = momentum(asset, 48);
+      if (m48 !== null && m48 < 0) sell = true;
+    }
+    if (!sell && kind === "main") {
+      if (age >= 240) {
+        sell = true;
+      } else if (age >= 160 && !extended) {
+        const s = sigma(asset);
+        const m96 = momentum(asset, 96);
+        const z96 = s !== null && s > 0 && m96 !== null ? m96 / (s * Math.sqrt(96)) : null;
+        if (z96 !== null && z96 >= 2) extended = true;
+        else sell = true;
       }
     }
-
-    if (shouldSell) {
-      doSellAll(close);
-      emit({ action: "sell", pct: 100 });
-      return;
+    if (!sell && step === 284) {
+      const m16 = momentum(asset, 16);
+      if ((fillPrice > 0 && close / fillPrice - 1 < 0.015) || (m16 !== null && m16 < 0)) sell = true;
     }
-
-    emitHold();
-    return;
+    if (!sell) return hold;
+    trades++;
+    const soldAsset = heldAsset;
+    pending = {
+      side: "sell",
+      asset: soldAsset,
+      pct: 100,
+      spend: 0,
+      soldQty: heldQty,
+      kind: kind,
+      trailPct: trailPct,
+      stopPct: stopPct,
+      entryStep: entryStep,
+    };
+    if (kind === "main") mainRoundTripsDone++;
+    globalBlockedUntil = step + 8;
+    assetBlockedUntil[soldAsset] = step + (trailStop ? 48 : 24);
+    return JSON.stringify({ action: "sell", pct: 100 });
   }
 
+  if (filledSell && asset !== "RAY") return hold;
+  if (dead) return hold;
+  if (!(step > globalBlockedUntil)) return hold;
+
+  const buy = (pct: number, k: string, t: number, s: number): string => {
+    trades++;
+    pending = {
+      side: "buy",
+      asset: asset,
+      pct: pct,
+      spend: (E * pct) / 100,
+      soldQty: 0,
+      kind: k,
+      trailPct: t,
+      stopPct: s,
+      entryStep: step,
+    };
+    return JSON.stringify({ action: "buy", pct: pct });
+  };
+
+// Probe first, main trend second.
   if (trades === 0) {
-    if (step >= PROBE_MIN_STEP) {
-      const probeMomentum = momentum(asset, PROBE_MOMENTUM_BARS);
-      if (probeMomentum !== null && probeMomentum > 0) {
-        doBuy(asset, PROBE_PCT, close);
-        emit({ action: "buy", pct: PROBE_PCT });
-        return;
+    if (step >= 12) {
+      const own = momentum(asset, 12);
+      if (own !== null) {
+        let isMax = true;
+        for (const other of ASSETS) {
+          if (other === asset) continue;
+          const m = momentum(other, 12);
+          if (m !== null && own < m) isMax = false;
+        }
+        if (isMax && (own > 0 || step >= 24)) return buy(20, "probe", 0.02, 0.02);
       }
     }
-    emitHold();
-    return;
+    return hold;
   }
 
-  const longMomentum = momentum(asset, LONG_MOMENTUM_BARS);
-  if (longMomentum !== null && longMomentum > LONG_MOMENTUM_THRESHOLD) {
-    let isTop = true;
-    for (const other of ASSETS) {
-      if (other === asset) continue;
-      const otherMomentum = momentum(other, LONG_MOMENTUM_BARS);
-      if (otherMomentum !== null && otherMomentum >= longMomentum) {
-        isTop = false;
-        break;
+  if (step >= 96 && step < 240 && mainEntries < 2) {
+    let bestZ = -Infinity;
+    let bestAsset: string | null = null;
+    let bestSigma = 0;
+    const threshold = dd >= 0.0125 ? 2.0 : 1.6;
+    for (const a of ASSETS) {
+      const s = sigma(a);
+      if (s === null || s <= 0) continue;
+      const r96 = momentum(a, 96);
+      const r48 = momentum(a, 48);
+      const r16 = momentum(a, 16);
+      if (r96 === null || r48 === null || r16 === null) continue;
+      const z96 = r96 / (s * Math.sqrt(96));
+      const z48 = r48 / (s * Math.sqrt(48));
+      if (!(z96 >= threshold)) continue;
+      if (!(r96 >= FLOORS[a])) continue;
+      if (!(r48 > 0 && z48 >= 0.5)) continue;
+      if (!(r16 <= 10 * s)) continue;
+      if (!(step > assetBlockedUntil[a])) continue;
+      if (z96 > bestZ) {
+        bestZ = z96;
+        bestAsset = a;
+        bestSigma = s;
       }
     }
-
-    if (isTop) {
-      const total = totalHoldings();
-      let pct = total > 0 ? Math.floor((cash / total) * 100) : MAX_BUY_PCT;
-      pct = Math.max(MIN_TRADE_PCT, Math.min(MAX_BUY_PCT, pct));
-      doBuy(asset, pct, close);
-      emit({ action: "buy", pct });
-      return;
+    if (bestAsset !== null && bestAsset === asset) {
+      const trailA = clamp(2 * bestSigma * 4, 0.02, 0.05);
+      const stopA = clamp(1.2 * bestSigma * 4, 0.015, 0.04);
+      let risk = bestZ >= 2.75 ? 0.0175 : mainEntries >= 1 ? 0.006 : 0.01;
+      if (dd >= 0.0125) risk /= 2;
+      const pct = clamp(Math.round(((risk / trailA) * 100) / 5) * 5, 20, CAPS[asset]);
+      mainEntries++;
+      return buy(pct, "main", trailA, stopA);
     }
   }
 
-  emitHold();
+  return hold;
 }
 
-process.stdin.setEncoding("utf8");
 let buffer = "";
-
+process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk: string) => {
   buffer += chunk;
-  let newlineIndex = buffer.indexOf("\n");
-  while (newlineIndex >= 0) {
-    const line = buffer.slice(0, newlineIndex).replace(/\r$/, "");
-    buffer = buffer.slice(newlineIndex + 1);
-    handleLine(line);
-    newlineIndex = buffer.indexOf("\n");
+  let idx = buffer.indexOf("\n");
+  while (idx >= 0) {
+    let line = buffer.slice(0, idx);
+    buffer = buffer.slice(idx + 1);
+    if (line.endsWith("\r")) line = line.slice(0, -1);
+    process.stdout.write(handleLine(line) + "\n");
+    idx = buffer.indexOf("\n");
   }
 });
-
 process.stdin.on("end", () => {
   if (buffer.length > 0) {
-    const line = buffer.replace(/\r$/, "");
+    let line = buffer;
     buffer = "";
-    handleLine(line);
+    if (line.endsWith("\r")) line = line.slice(0, -1);
+    process.stdout.write(handleLine(line) + "\n");
   }
 });

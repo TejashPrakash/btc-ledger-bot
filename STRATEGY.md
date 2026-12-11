@@ -1,55 +1,64 @@
-# Strategy: selective 24-hour trend following in BTC terms
+# Strategy
 
-## What the score rewards
+Cash is the default position. The bot starts with 1 BTC, at most one
+position at a time, and only risks capital when a trend is strong in
+volatility units, with position size set by a fixed risk budget over a
+volatility-scaled trailing stop. An equity drawdown breaker stops all
+trading for the rest of the window once equity falls 2% below its peak,
+because the score (final BTC x (1 - worst drawdown)) punishes a second
+dip twice.
 
-The score is `final BTC × (1 − worst drawdown)`, floored once. A 10% dip costs a tenth of
-the whole result even if the account later recovers, so time spent out of the market costs
-nothing while a deep dip costs twice.
+## Probe trade (eligibility)
 
-## What the data said
+From step 12, the bot buys 20% of the asset with the strongest 12-candle
+(3-hour) momentum when that momentum is positive (by step 24 it buys the
+strongest anyway). The probe exits on a 2% trailing stop from the highest
+close since entry, on a 2% stop below the fill, when the 12-candle
+momentum turns negative (after 3 steps), or after 12 steps. This keeps
+the entry prize-eligible (at least one filled trade) at a cost of roughly
+0.1-0.5% of equity.
 
-I replayed the bounty's exact rules (0.3% fee per side, trades of at least 20% of holdings,
-fills at the next candle's open) over 363 rolling 72-hour windows of real 15-minute bars
-from 2026-09-08 to 2026-12-11, for ETH/BTC and SOL/BTC (Binance) and RAY/BTC (RAYUSDT
-divided by BTCUSDT):
+## Main trend entries
 
-| strategy | mean score | median | best window |
-| --- | --- | --- | --- |
-| hold BTC (cash) | 1.000 | 1.000 | 1.000 |
-| hold ETH | 0.966 | 0.966 | 1.089 |
-| hold SOL | 0.957 | 0.960 | 1.071 |
-| hold RAY | 0.918 | 0.917 | 1.267 |
-| momentum rotation, 24h, 2% entry, 3% trail | 0.913 | 0.922 | 1.073 |
-| momentum rotation, 24h, 4% entry, 6% trail | 0.948 | 0.955 | 1.042 |
-| momentum rotation, 24h, 6% entry, 6% trail | 0.967 | 0.993 | 1.029 |
+From step 96 (24 hours of candles) and before step 240, at most two main
+round trips. For each asset the bot computes the 48- and 96-candle
+returns, the one-candle return volatility sigma over the last up-to-96
+candles, and z-scores z96 = r96 / (sigma * sqrt(96)) and z48 likewise.
+An asset qualifies when z96 >= 1.6, r96 clears a per-asset floor
+(ETH 2%, SOL 2.5%, RAY 4%), r48 > 0 with z48 >= 0.5, and the move is not
+parabolic (r16 <= 10 * sigma). The highest-z qualifying asset is bought.
+If equity drawdown already exceeds 1.25%, the z bar rises to 2.0 and the
+size is halved.
 
-Over that period the three assets fell against BTC (ETH −1.7%, SOL −6.1%, RAY +79% with
-deep swings), and every long-only rule lost to plain cash on average. The stricter the
-entry filter, the smaller the loss: most of the field's loss came from entering on weak
-signals and paying fees on the churn.
+Sizing: the trailing stop is trail = clamp(2 * sigma * sqrt(16), 2%, 5%)
+and the initial stop is clamp(1.2 * sigma * sqrt(16), 1.5%, 4%) below the
+fill. The risk budget is 1.0% of equity for the first main trade, 1.75%
+when z96 >= 2.75 (exceptional trend), and 0.6% thereafter. Position
+percent = risk budget / trail, rounded to the nearest 5, clamped to
+20% minimum and per-asset caps (ETH 70%, SOL 60%, RAY 50%). Typical
+first-trade sizes are 25-40%: enough to gain several percent in a real
+trend, bounded to about 1% of equity per failed trade.
 
-The leaderboard's practice scores (all 1.429 trillion pBTC, identical down to the pBTC)
-come from tuning on the practice window, which the kit ships as data. Practice scores do
-not count toward the places, and the final window is recorded only after entries close,
-so a bot fitted to practice has no edge in the final.
+## Exits
 
-## What this bot does
+Whichever comes first: the volatility trailing stop from the highest
+close since entry; the initial stop below the fill; a momentum break
+(48-candle return < 0 after holding at least 24 steps); a time stop at
+160 steps unless z96 >= 2 then (hard exit at 240); the 2% equity
+drawdown breaker (sell everything, trade no more this window); or the
+endgame rule at step 284 (sell only if the gain since fill is under
+1.5% or the 16-candle return is negative; otherwise ride the forced
+end-of-window sale, which charges the same 0.3% fee).
 
-1. **Cash is the base state.** It holds BTC unless an asset shows a real trend.
-2. **Entry:** it buys the single strongest asset only when that asset's close is more than
-   3% above its close 24 hours (96 candles) earlier, and no other asset is stronger.
-3. **Exit:** a 5% trailing stop from the highest close since entry, or a switch to a rival
-   whose 24-hour momentum is more than 2% better.
-4. **The bar:** the rules rank an entry below every entrant that traded unless it has at
-   least one filled trade, so the bot makes one small 20% probe trade early (from candle 6,
-   held at most 8 candles). It costs about 0.1% of the account if it goes wrong, and it
-   makes the entry prize-eligible whatever the market does.
-5. **No borrowing, no shorting, no look-ahead.** One position at a time, decisions made on
-   the asset's own line from closes already received, all arithmetic in whole pBTC.
+After an exit, the sold asset is blocked for 48 steps (trailing/initial
+stop) or 24 steps (momentum/time exit), and no new buy is made for
+8 steps. All sells are 100% (the whole position).
 
-## Why this and not the safest possible entry
+## Accounting
 
-A pure cash bot scores about 1.0 and can never take a place above the bots that catch the
-window's move. This bot keeps almost all of that safety (its losing windows lose a few
-percent, not tens) while keeping the upside of a real trend: in the backtest its best
-windows returned 3% to 7% at a shallow drawdown, which is what a place in this field needs.
+The bot mirrors the replay ledger in order: orders fill at the filled
+asset's next candle open with a 0.997 fee multiplier, pending fills are
+applied when that asset's next line arrives, and equity is BTC cash plus
+the held position at its latest close. Decisions are deterministic and
+never use wall-clock time or randomness; malformed lines are answered
+with hold.
