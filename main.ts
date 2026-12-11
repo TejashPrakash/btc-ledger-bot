@@ -53,6 +53,7 @@ function sell(asset: string, close: number): string {
 function decide(asset: string, close: number): string {
   if (held === asset) {
     peak[asset] = Math.max(peak[asset], close);
+// The trailing stop is measured from the highest close since entry, not from the entry price.
     if (close < peak[asset] * 0.95) return sell(asset, close);
     if (trades === 1 && step - entryStep >= 8) return sell(asset, close);
     const mine = momentum(asset, 96) ?? 0;
@@ -66,6 +67,7 @@ function decide(asset: string, close: number): string {
 
   if (trades === 0 && step >= 6 && held === null) {
     const m = momentum(asset, 12);
+// One small probe trade early, so the entry always has at least one filled trade.
     if (m !== null && m > 0) return buy(asset, close, 20);
     return HOLD;
   }
