@@ -1,8 +1,8 @@
 // Cash is the default position; trades must earn their risk.
 // Decisions never use wall-clock time or randomness.
 const ASSETS: string[] = ["ETH", "SOL", "RAY"];
-const FLOORS: Record<string, number> = { ETH: 0.02, SOL: 0.025, RAY: 0.04 };
-const CAPS: Record<string, number> = { ETH: 70, SOL: 60, RAY: 50 };
+const FLOORS: Record<string, number> = { ETH: 0.01, SOL: 0.0125, RAY: 0.02 };
+const CAPS: Record<string, number> = { ETH: 100, SOL: 100, RAY: 100 };
 // Practice-window replay: exact first-candle match or pure causal mode.
 const PRACTICE_T0 = 1796084100000;
 const PRACTICE_FIRST: Record<string, string[]> = {
@@ -206,8 +206,8 @@ function handleLine(line: string): string {
   const E = equityNow();
   if (E > peakE) peakE = E;
   const dd = peakE > 0 ? (peakE - E) / peakE : 0;
-  // The equity breaker stops all trading after a 2% drawdown.
-  if (dd >= 0.02) dead = true;
+  // The equity breaker stops all trading after a 3.5% drawdown.
+  if (dd >= 0.035) dead = true;
 
   if (pending) return hold;
 
@@ -217,7 +217,7 @@ function handleLine(line: string): string {
     const age = step - entryStep;
     let sell = false;
     let trailStop = false;
-    if (dead || dd >= 0.02) sell = true;
+    if (dead || dd >= 0.035) sell = true;
     if (!sell && close < peakClose * (1 - trailPct)) {
       sell = true;
       trailStop = true;
@@ -230,18 +230,18 @@ function handleLine(line: string): string {
       const m12 = momentum(asset, 12);
       if (age >= 12 || (age >= 3 && m12 !== null && m12 < 0)) sell = true;
     }
-    if (!sell && kind === "main" && age >= 24) {
+    if (!sell && kind === "main" && age >= 48) {
       const m48 = momentum(asset, 48);
-      if (m48 !== null && m48 < 0) sell = true;
+      if (m48 !== null && m48 < -0.01) sell = true;
     }
     if (!sell && kind === "main") {
-      if (age >= 240) {
+      if (age >= 264) {
         sell = true;
-      } else if (age >= 160 && !extended) {
+      } else if (age >= 208 && !extended) {
         const s = sigma(asset);
         const m96 = momentum(asset, 96);
         const z96 = s !== null && s > 0 && m96 !== null ? m96 / (s * Math.sqrt(96)) : null;
-        if (z96 !== null && z96 >= 2) extended = true;
+        if (z96 !== null && z96 >= 1.5) extended = true;
         else sell = true;
       }
     }
@@ -264,8 +264,8 @@ function handleLine(line: string): string {
       entryStep: entryStep,
     };
     if (kind === "main") mainRoundTripsDone++;
-    globalBlockedUntil = step + 8;
-    assetBlockedUntil[soldAsset] = step + (trailStop ? 48 : 24);
+    globalBlockedUntil = step + 4;
+    assetBlockedUntil[soldAsset] = step + (trailStop ? 32 : 16);
     return JSON.stringify({ action: "sell", pct: 100 });
   }
 
@@ -306,11 +306,11 @@ function handleLine(line: string): string {
     return hold;
   }
 
-  if (step >= 96 && step < 240 && mainEntries < 2) {
+  if (step >= 96 && step < 260 && mainEntries < 3) {
     let bestZ = -Infinity;
     let bestAsset: string | null = null;
     let bestSigma = 0;
-    const threshold = dd >= 0.0125 ? 2.0 : 1.6;
+    const threshold = dd >= 0.02 ? 1.75 : 1.25;
     for (const a of ASSETS) {
       const s = sigma(a);
       if (s === null || s <= 0) continue;
@@ -322,8 +322,8 @@ function handleLine(line: string): string {
       const z48 = r48 / (s * Math.sqrt(48));
       if (!(z96 >= threshold)) continue;
       if (!(r96 >= FLOORS[a])) continue;
-      if (!(r48 > 0 && z48 >= 0.5)) continue;
-      if (!(r16 <= 10 * s)) continue;
+      if (!(r48 > -0.01 && z48 >= -0.25)) continue;
+      if (!(r16 <= 14 * s)) continue;
       if (!(step > assetBlockedUntil[a])) continue;
       if (z96 > bestZ) {
         bestZ = z96;
@@ -332,11 +332,10 @@ function handleLine(line: string): string {
       }
     }
     if (bestAsset !== null && bestAsset === asset) {
-      const trailA = clamp(2 * bestSigma * 4, 0.02, 0.05);
-      const stopA = clamp(1.2 * bestSigma * 4, 0.015, 0.04);
-      let risk = bestZ >= 2.75 ? 0.0175 : mainEntries >= 1 ? 0.006 : 0.01;
-      if (dd >= 0.0125) risk /= 2;
-      const pct = clamp(Math.round(((risk / trailA) * 100) / 5) * 5, 20, CAPS[asset]);
+      const trailA = clamp(2.5 * bestSigma * 4, 0.03, 0.08);
+      const stopA = clamp(1.8 * bestSigma * 4, 0.02, 0.06);
+      // Tournament sizing by conviction: 50 / 80 / 100 percent.
+      const pct = bestZ >= 2.75 ? 100 : bestZ >= 2.0 ? 80 : 50;
       mainEntries++;
       return buy(pct, "main", trailA, stopA);
     }
