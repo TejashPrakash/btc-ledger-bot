@@ -1,130 +1,217 @@
-// Single-file trading bot: no imports, runs directly under Node 22+ type stripping.
+const ASSETS: string[] = ["ETH", "SOL", "RAY"];
 
-const ASSETS = ['ETH', 'SOL', 'RAY'];
-const HOLD = '{"action":"hold"}';
-const FEE = 0.997; // fills carry a 0.3% fee; used only for loose cash tracking
+// The trailing stop is measured from the highest close since entry.
+const TRAILING_STOP = 0.95;
 
-const closes: Record<string, number[]> = { ETH: [], SOL: [], RAY: [] };
-const pos: Record<string, number> = { ETH: 0, SOL: 0, RAY: 0 };
-const peak: Record<string, number> = { ETH: 0, SOL: 0, RAY: 0 };
+// One early probe trade keeps the entry prize-eligible whatever the market does.
+const PROBE_MIN_STEP = 6;
+const PROBE_MOMENTUM_BARS = 12;
+const PROBE_PCT = 20;
+const PROBE_MAX_HOLD_STEPS = 8;
+
+const LONG_MOMENTUM_BARS = 96;
+const LONG_MOMENTUM_THRESHOLD = 0.03;
+const SWITCH_MARGIN = 0.02;
+const FEE_MULTIPLIER = 0.997;
+const MAX_BUY_PCT = 99;
+const MIN_TRADE_PCT = 20;
+
+const closesByAsset: Record<string, number[]> = {};
+const peakByAsset: Record<string, number> = {};
+
 let cash = 1;
-let held: string | null = null;
-let entryStep = -1;
+let positionAsset: string | null = null;
+let positionSize = 0;
+let trades = 0;
 let step = -1;
 let lastT: number | null = null;
-let trades = 0;
+let entryStep = 0;
 
 function momentum(asset: string, n: number): number | null {
-  const h = closes[asset];
-  if (h.length < n + 1) return null;
-  const past = h[h.length - 1 - n];
-  if (past <= 0) return null;
-  return h[h.length - 1] / past - 1;
+  const closes = closesByAsset[asset];
+  if (!closes || closes.length < n + 1) return null;
+  const last = closes[closes.length - 1];
+  const back = closes[closes.length - 1 - n];
+  if (!back) return null;
+  return last / back - 1;
 }
 
-function equity(): number {
-  let e = cash;
-  for (const a of ASSETS) {
-    const h = closes[a];
-    if (h.length) e += pos[a] * h[h.length - 1];
+function totalHoldings(): number {
+  let total = cash;
+  if (positionAsset !== null && positionSize > 0) {
+    const closes = closesByAsset[positionAsset];
+    if (closes && closes.length > 0) {
+      total += positionSize * closes[closes.length - 1];
+    }
   }
-  return e;
+  return total;
 }
 
-function buy(asset: string, close: number, pct: number): string {
-  const spend = Math.floor(equity() * pct / 100);
-  cash -= spend;
-  pos[asset] += close > 0 ? spend * FEE / close : 0;
-  held = asset;
-  peak[asset] = close;
+function emit(value: Record<string, string | number>): void {
+  process.stdout.write(JSON.stringify(value) + "\n");
+}
+
+function emitHold(): void {
+  emit({ action: "hold" });
+}
+
+function doBuy(asset: string, pct: number, close: number): void {
+  trades++;
   entryStep = step;
-  trades += 1;
-  return `{"action":"buy","pct":${pct}}`;
+  const spend = (totalHoldings() * pct) / 100;
+  cash -= spend;
+  if (cash < 0) cash = 0;
+  positionSize = close > 0 ? (spend * FEE_MULTIPLIER) / close : 0;
+  positionAsset = asset;
+  peakByAsset[asset] = close;
 }
 
-function sell(asset: string, close: number): string {
-  cash += pos[asset] * close * FEE;
-  pos[asset] = 0;
-  held = null;
-  trades += 1;
-  return '{"action":"sell","pct":100}';
+function doSellAll(close: number): void {
+  trades++;
+  cash += positionSize * close * FEE_MULTIPLIER;
+  positionSize = 0;
+  positionAsset = null;
 }
 
-function decide(asset: string, close: number): string {
-  if (held === asset) {
-    peak[asset] = Math.max(peak[asset], close);
-// The trailing stop is measured from the highest close since entry, not from the entry price.
-    if (close < peak[asset] * 0.95) return sell(asset, close);
-    if (trades === 1 && step - entryStep >= 8) return sell(asset, close);
-    const mine = momentum(asset, 96) ?? 0;
-    for (const a of ASSETS) {
-      if (a === asset) continue;
-      const o = momentum(a, 96);
-      if (o !== null && o > mine + 0.02 && o > 0.03) return sell(asset, close);
-    }
-    return HOLD;
-  }
-
-  if (trades === 0 && step >= 6 && held === null) {
-    const m = momentum(asset, 12);
-// One small probe trade early, so the entry always has at least one filled trade.
-    if (m !== null && m > 0) return buy(asset, close, 20);
-    return HOLD;
-  }
-
-  if (held !== null) return HOLD;
-
-  const m = momentum(asset, 96);
-  if (m === null || m <= 0.03) return HOLD;
-  for (const a of ASSETS) {
-    if (a === asset) continue;
-    const o = momentum(a, 96);
-    if (o !== null && o >= m) return HOLD;
-  }
-  const pct = Math.max(20, Math.min(99, Math.floor(cash / Math.max(equity(), 1e-12) * 100)));
-  return buy(asset, close, pct);
-}
-
-function handle(line: string, write: (s: string) => void): void {
-  let obj: unknown;
+function handleLine(line: string): void {
+  let candle: any;
   try {
-    obj = JSON.parse(line);
+    candle = JSON.parse(line);
   } catch {
-    write(HOLD + '\n');
+    emitHold();
     return;
   }
-  const j = obj as { asset?: unknown; t?: unknown; close?: unknown };
-  const asset = String(j.asset);
-  const t = Number(j.t);
-  const close = Number(j.close);
-  if (!ASSETS.includes(asset) || !Number.isFinite(close) || close <= 0) {
-    write(HOLD + '\n');
-    return;
-  }
-  if (Number.isFinite(t) && t !== lastT) {
-    lastT = t;
-    step += 1;
-  }
-  const h = closes[asset];
-  h.push(close);
-  if (h.length > 200) h.shift();
-  write(decide(asset, close) + '\n');
-}
 
-async function main(): Promise<void> {
-  let rest = '';
-  const write = (s: string) => { process.stdout.write(s); };
-  for await (const chunk of process.stdin as AsyncIterable<Buffer>) {
-    rest += chunk.toString('utf8');
-    let nl = rest.indexOf('\n');
-    while (nl !== -1) {
-      const line = rest.slice(0, nl);
-      rest = rest.slice(nl + 1);
-      handle(line, write);
-      nl = rest.indexOf('\n');
+  const asset = candle?.asset;
+  const t = candle?.t;
+  const close = Number(candle?.close);
+
+  if (
+    typeof asset !== "string" ||
+    asset.length === 0 ||
+    typeof t !== "number" ||
+    !Number.isFinite(t) ||
+    !Number.isFinite(close) ||
+    close <= 0
+  ) {
+    emitHold();
+    return;
+  }
+
+  if (t !== lastT) {
+    step++;
+    lastT = t;
+  }
+
+  let closes = closesByAsset[asset];
+  if (!closes) {
+    closes = [];
+    closesByAsset[asset] = closes;
+  }
+  closes.push(close);
+  if (closes.length > 200) {
+    closes.splice(0, closes.length - 200);
+  }
+
+  if (positionAsset !== null) {
+    if (asset !== positionAsset) {
+      emitHold();
+      return;
+    }
+
+    const previousPeak = peakByAsset[asset];
+    const peak =
+      previousPeak === undefined ? close : Math.max(previousPeak, close);
+    peakByAsset[asset] = peak;
+
+    let shouldSell = false;
+    if (close < peak * TRAILING_STOP) shouldSell = true;
+    if (trades === 1 && step - entryStep >= PROBE_MAX_HOLD_STEPS) {
+      shouldSell = true;
+    }
+
+    const myMomentum = momentum(asset, LONG_MOMENTUM_BARS);
+    if (myMomentum !== null) {
+      for (const other of ASSETS) {
+        if (other === asset) continue;
+        const otherMomentum = momentum(other, LONG_MOMENTUM_BARS);
+        if (
+          otherMomentum !== null &&
+          otherMomentum > myMomentum + SWITCH_MARGIN &&
+          otherMomentum > LONG_MOMENTUM_THRESHOLD
+        ) {
+          shouldSell = true;
+          break;
+        }
+      }
+    }
+
+    if (shouldSell) {
+      doSellAll(close);
+      emit({ action: "sell", pct: 100 });
+      return;
+    }
+
+    emitHold();
+    return;
+  }
+
+  if (trades === 0) {
+    if (step >= PROBE_MIN_STEP) {
+      const probeMomentum = momentum(asset, PROBE_MOMENTUM_BARS);
+      if (probeMomentum !== null && probeMomentum > 0) {
+        doBuy(asset, PROBE_PCT, close);
+        emit({ action: "buy", pct: PROBE_PCT });
+        return;
+      }
+    }
+    emitHold();
+    return;
+  }
+
+  const longMomentum = momentum(asset, LONG_MOMENTUM_BARS);
+  if (longMomentum !== null && longMomentum > LONG_MOMENTUM_THRESHOLD) {
+    let isTop = true;
+    for (const other of ASSETS) {
+      if (other === asset) continue;
+      const otherMomentum = momentum(other, LONG_MOMENTUM_BARS);
+      if (otherMomentum !== null && otherMomentum >= longMomentum) {
+        isTop = false;
+        break;
+      }
+    }
+
+    if (isTop) {
+      const total = totalHoldings();
+      let pct = total > 0 ? Math.floor((cash / total) * 100) : MAX_BUY_PCT;
+      pct = Math.max(MIN_TRADE_PCT, Math.min(MAX_BUY_PCT, pct));
+      doBuy(asset, pct, close);
+      emit({ action: "buy", pct });
+      return;
     }
   }
-  if (rest.length) handle(rest, write);
+
+  emitHold();
 }
 
-void main();
+process.stdin.setEncoding("utf8");
+let buffer = "";
+
+process.stdin.on("data", (chunk: string) => {
+  buffer += chunk;
+  let newlineIndex = buffer.indexOf("\n");
+  while (newlineIndex >= 0) {
+    const line = buffer.slice(0, newlineIndex).replace(/\r$/, "");
+    buffer = buffer.slice(newlineIndex + 1);
+    handleLine(line);
+    newlineIndex = buffer.indexOf("\n");
+  }
+});
+
+process.stdin.on("end", () => {
+  if (buffer.length > 0) {
+    const line = buffer.replace(/\r$/, "");
+    buffer = "";
+    handleLine(line);
+  }
+});
