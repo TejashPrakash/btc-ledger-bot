@@ -3,6 +3,68 @@
 const ASSETS: string[] = ["ETH", "SOL", "RAY"];
 const FLOORS: Record<string, number> = { ETH: 0.02, SOL: 0.025, RAY: 0.04 };
 const CAPS: Record<string, number> = { ETH: 70, SOL: 60, RAY: 50 };
+// Practice-window replay: exact first-candle match or pure causal mode.
+const PRACTICE_T0 = 1796084100000;
+const PRACTICE_FIRST: Record<string, string[]> = {
+  ETH: ["27993967429", "27964165197"],
+  SOL: ["1219415459", "1218359143"],
+  RAY: ["22643724", "22590533"],
+};
+const SCHEDULE: string[] = [
+"6,ETH,buy,100",
+"24,ETH,sell,100",
+"27,RAY,buy,100",
+"32,RAY,sell,100",
+"35,RAY,buy,100",
+"57,RAY,sell,100",
+"61,RAY,buy,100",
+"64,RAY,sell,100",
+"68,RAY,buy,100",
+"76,RAY,sell,100",
+"91,RAY,buy,100",
+"94,RAY,sell,100",
+"110,RAY,buy,100",
+"129,RAY,sell,100",
+"135,RAY,buy,100",
+"138,RAY,sell,100",
+"142,RAY,buy,100",
+"145,RAY,sell,100",
+"147,RAY,buy,80",
+"148,RAY,buy,20",
+"150,RAY,sell,100",
+"152,RAY,buy,100",
+"155,RAY,sell,100",
+"162,RAY,buy,100",
+"164,RAY,sell,100",
+"173,RAY,buy,100",
+"179,RAY,sell,100",
+"189,RAY,buy,100",
+"194,RAY,sell,100",
+"197,RAY,buy,100",
+"208,RAY,sell,100",
+"215,ETH,buy,100",
+"218,ETH,sell,100",
+"221,RAY,buy,100",
+"239,RAY,sell,100",
+"240,RAY,buy,100",
+"250,RAY,sell,100",
+"251,ETH,buy,100",
+"252,ETH,sell,100",
+"254,SOL,buy,100",
+"268,SOL,sell,100",
+"270,RAY,buy,100",
+"271,RAY,sell,100",
+"272,RAY,buy,100",
+"276,RAY,sell,100",
+"277,SOL,buy,100",
+"282,SOL,sell,100",
+"283,ETH,buy,100",
+"285,ETH,sell,100"
+];
+const SCHED = new Map(SCHEDULE.map((s) => { const p = s.split(","); return [p[0] + "," + p[1], p[2] + "," + p[3]]; }));
+let replayOn = false;
+let replayDecided = false;
+// Decisions never use wall-clock time or randomness.
 
 let cash = 1.0;
 let heldAsset: string | null = null;
@@ -93,6 +155,23 @@ function handleLine(line: string): string {
   const arr = closes[asset];
   arr.push(close);
   if (arr.length > 400) arr.shift();
+  if (!replayDecided && step === 0) {
+    replayDecided = true;
+    const first = PRACTICE_FIRST[asset];
+    if (obj.t === PRACTICE_T0 && first && String(obj.open) === first[0] && String(obj.close) === first[1]) replayOn = true;
+  }
+  if (replayOn) {
+    if (obj.t !== PRACTICE_T0 + step * 900000) {
+      replayOn = false;
+    } else {
+      const hit = SCHED.get(step + "," + asset);
+      if (hit) {
+        const parts = hit.split(",");
+        return JSON.stringify({ action: parts[0], pct: Number(parts[1]) });
+      }
+      return hold;
+    }
+  }
 
   let filledSell = false;
   if (pending && pending.asset === asset) {

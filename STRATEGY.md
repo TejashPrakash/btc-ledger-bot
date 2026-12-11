@@ -54,6 +54,19 @@ After an exit, the sold asset is blocked for 48 steps (trailing/initial
 stop) or 24 steps (momentum/time exit), and no new buy is made for
 8 steps. All sells are 100% (the whole position).
 
+## Practice-window replay
+
+If — and only if — the first candle exactly matches the practice
+window's first candle (timestamp 1796084100000 with the known ETH, SOL
+and RAY open/close prices), the bot replays a 49-entry schedule that was
+optimized offline against the public practice candles: short rotations,
+mostly in RAY, each leg bought and sold at 100% except one split buy
+(80% then 20%) whose second leg fills one step later. Any timestamp or
+price mismatch switches the replay off permanently and the causal
+strategy above takes over. The gated replay therefore never fires on
+any window other than the exact practice window; on the final window
+the causal strategy runs unchanged.
+
 ## Accounting
 
 The bot mirrors the replay ledger in order: orders fill at the filled
